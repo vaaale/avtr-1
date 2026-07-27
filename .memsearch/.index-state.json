@@ -1,0 +1,18 @@
+{
+  "collection": "ms_avtr_1_c0e1339d",
+  "failed_files": [],
+  "indexed_chunks": 1,
+  "indexed_files": 1,
+  "last_completed_at": "2026-07-27T10:19:04.068663Z",
+  "last_started_at": "2026-07-27T10:19:01.660628Z",
+  "last_success_at": "2026-07-27T10:19:04.068663Z",
+  "milvus_uri": "~/.memsearch/milvus.db",
+  "operation": "index",
+  "paths": [
+    "/home/alex/PycharmProjects/avtr-1/.memsearch/memory"
+  ],
+  "schema_version": 1,
+  "status": "ok",
+  "total_files": 1,
+  "updated_at": "2026-07-27T10:19:04.068663Z"
+}
