@@ -23,12 +23,14 @@ from avaturn_live_streamer.conversation_engines.configs import (
     ConversationEngineConfig,
     OpenAIRealtimeAPIConversationEngineConfig,
     OpenaiRealtimeApiVoice,
+    PipelineConversationEngineConfig,
 )
+from avaturn_live_streamer.conversation_engines.pipeline_client import PipelineClient
 from avaturn_live_streamer.conversation_engines.realtime_api_client import RealtimeApiClient
 from avaturn_live_streamer.event_bus import EventBus
 
-EngineKind = Literal["openai", "cartesia"]
-ENGINE_KINDS: tuple[EngineKind, ...] = ("openai", "cartesia")
+EngineKind = Literal["openai", "cartesia", "pipeline"]
+ENGINE_KINDS: tuple[EngineKind, ...] = ("openai", "cartesia", "pipeline")
 
 type EngineRun = Callable[[EventBus, StreamClocks], Coroutine[None, None, None]]
 type BuiltEngine = tuple[ConversationEngineConfig, EngineRun]
@@ -58,8 +60,11 @@ class CartesiaEngineOptions(BaseModel):
     agent_id: str
 
 
+# `PipelineConversationEngineConfig` doubles as its own `EngineOptions`: unlike
+# OpenAI/Cartesia there's no ephemeral-token minting step between what the
+# browser sends and what the engine runs with, so no separate options model.
 EngineOptions = Annotated[
-    OpenAIEngineOptions | CartesiaEngineOptions,
+    OpenAIEngineOptions | CartesiaEngineOptions | PipelineConversationEngineConfig,
     Discriminator("type"),
 ]
 
@@ -144,9 +149,19 @@ async def build_openai(
     return cfg, RealtimeApiClient(cfg).run
 
 
+async def build_pipeline(
+    *,
+    stream_id: str,
+    options: PipelineConversationEngineConfig,
+) -> BuiltEngine:
+    return options, PipelineClient(options, stream_id=stream_id).run
+
+
 async def build_engine(options: EngineOptions, *, stream_id: str) -> BuiltEngine:
     match options:
         case OpenAIEngineOptions():
             return await build_openai(stream_id=stream_id, options=options)
         case CartesiaEngineOptions():
             return await build_cartesia(stream_id=stream_id, options=options)
+        case PipelineConversationEngineConfig():
+            return await build_pipeline(stream_id=stream_id, options=options)
