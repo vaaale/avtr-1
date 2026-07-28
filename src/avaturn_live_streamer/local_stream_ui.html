@@ -182,6 +182,45 @@
     video { width: 100%; height: 100%; display: block; object-fit: contain; background: #000; }
     .modal-controls { margin-top: 14px; }
 
+    .transcript-panel {
+      margin-top: 14px;
+      border-top: 1px solid var(--border);
+      padding-top: 12px;
+    }
+    .transcript-log {
+      max-height: 160px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 13px;
+    }
+    .transcript-empty { color: var(--muted); font-size: 12px; }
+    .transcript-line { display: flex; gap: 8px; align-items: baseline; }
+    .transcript-line .transcript-role {
+      flex: 0 0 auto;
+      width: 64px;
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+    }
+    .transcript-line.assistant .transcript-role { color: var(--accent); }
+    .transcript-line .transcript-text { color: var(--text); word-break: break-word; }
+    .transcript-line.assistant.pending .transcript-text { color: var(--muted); }
+    .latency-bar {
+      display: flex;
+      gap: 16px;
+      margin-top: 10px;
+      padding-top: 8px;
+      border-top: 1px solid var(--border);
+      font-size: 11px;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .latency-bar b { color: var(--text); font-weight: 600; text-transform: none; letter-spacing: normal; }
+
     .mic-toggle-wrap {
       display: flex;
       align-items: center;
@@ -309,6 +348,7 @@
     const ENGINE_TABS = [
       { id: "openai", label: "OpenAI Realtime" },
       { id: "cartesia", label: "Cartesia" },
+      { id: "pipeline", label: "Pipeline (STT+LLM+TTS)" },
     ];
 
     // Echo cancellation + noise suppression + auto gain control. Suppresses
@@ -336,6 +376,12 @@
     const DEFAULT_OPENAI_PROMPT =
       "You are a friendly, concise voice assistant. Speak naturally and keep " +
       "answers under 50 words. Avoid emojis or unreadable symbols.";
+    const DEFAULT_PIPELINE_PROMPT = DEFAULT_OPENAI_PROMPT;
+    const PIPELINE_TTS_MODES = [
+      { id: "default", label: "Default voice" },
+      { id: "design", label: "Voice design" },
+      { id: "clone", label: "Voice clone" },
+    ];
 
     function useLocalStorage(key, initial) {
       const [val, setVal] = useState(() => {
@@ -348,6 +394,55 @@
         try { localStorage.setItem(key, val ?? ""); } catch {}
       }, [key, val]);
       return [val, setVal];
+    }
+
+    // Same as useLocalStorage but for JSON-serializable values (the voice
+    // design panel's category -> selection map, whose keys come from
+    // whatever categories the TTS server reports).
+    function useLocalStorageJSON(key, initial) {
+      const [val, setVal] = useState(() => {
+        try {
+          const v = localStorage.getItem(key);
+          return v === null ? initial : JSON.parse(v);
+        } catch { return initial; }
+      });
+      useEffect(() => {
+        try { localStorage.setItem(key, JSON.stringify(val)); } catch {}
+      }, [key, val]);
+      return [val, setVal];
+    }
+
+    function useDebouncedValue(value, delayMs) {
+      const [debounced, setDebounced] = useState(value);
+      useEffect(() => {
+        const t = setTimeout(() => setDebounced(value), delayMs);
+        return () => clearTimeout(t);
+      }, [value, delayMs]);
+      return debounced;
+    }
+
+    // Generic GET-and-parse-JSON hook used by the pipeline engine panel to
+    // load STT models / TTS voices / TTS voice-design options from whatever
+    // base URL the user has typed in, without a bespoke hook per resource.
+    function useJsonFetch(url) {
+      const [state, setState] = useState({ status: "idle", data: null, error: null });
+      useEffect(() => {
+        if (!url) { setState({ status: "idle", data: null, error: null }); return; }
+        let alive = true;
+        setState((s) => ({ ...s, status: "loading" }));
+        (async () => {
+          try {
+            const r = await fetch(url);
+            if (!r.ok) throw new Error(`${r.status}: ${await r.text()}`);
+            const data = await r.json();
+            if (alive) setState({ status: "ok", data, error: null });
+          } catch (e) {
+            if (alive) setState({ status: "error", data: null, error: e.message || String(e) });
+          }
+        })();
+        return () => { alive = false; };
+      }, [url]);
+      return state;
     }
 
     async function fetchIceConfig() {
@@ -675,6 +770,148 @@
       `;
     }
 
+    // Config panel for the "pipeline" engine (decoupled STT / LLM / TTS).
+    // Model/voice/design-option lists are fetched live from whatever base
+    // URLs the user has typed in (via `pipeline.sttModels` /
+    // `pipeline.ttsVoices` / `pipeline.ttsDesignOptions`, all
+    // `useJsonFetch` results wired up in `App`), so this stays correct as
+    // the remote servers' available models/voices change.
+    function PipelinePanel({ pipeline: p }) {
+      const models = (p.sttModels.data && p.sttModels.data.models) || [];
+      const voices = (p.ttsVoices.data && p.ttsVoices.data.voices) || [];
+      const categories = (p.ttsDesignOptions.data && p.ttsDesignOptions.data.categories) || [];
+
+      return html`
+        <div class="engine-panel">
+          <div class="field"><label style="margin-top:0">Speech-to-text</label></div>
+          <div class="field">
+            <label for="pl-stt-url">STT Base URL</label>
+            <input id="pl-stt-url" type="text" value=${p.sttBaseUrl}
+                   onInput=${(e) => p.setSttBaseUrl(e.target.value)}
+                   placeholder="http://host:8082" />
+            <div class="hint">Any OpenAI-compatible <code>/v1/audio/transcriptions</code> server (e.g. Speaches).</div>
+          </div>
+          <div class="field">
+            <label for="pl-stt-model">Model</label>
+            ${models.length ? html`
+              <select id="pl-stt-model" value=${p.sttModel} onChange=${(e) => p.setSttModel(e.target.value)}>
+                <option value="">(choose a model)</option>
+                ${models.map((m) => html`<option value=${m}>${m}</option>`)}
+              </select>
+            ` : html`
+              <input id="pl-stt-model" type="text" value=${p.sttModel}
+                     onInput=${(e) => p.setSttModel(e.target.value)}
+                     placeholder="e.g. Systran/faster-whisper-large-v3" />
+            `}
+            ${p.sttModels.status === "error" ? html`<div class="hint" style="color:var(--danger)">Couldn't list models: ${p.sttModels.error}</div>` : null}
+          </div>
+          <div class="field">
+            <label for="pl-stt-key">API Key (optional)</label>
+            <input id="pl-stt-key" type="password" value=${p.sttApiKey}
+                   onInput=${(e) => p.setSttApiKey(e.target.value)} autocomplete="off" />
+          </div>
+
+          <div class="field" style="margin-top:8px"><label style="margin-top:0">LLM</label></div>
+          <div class="field">
+            <label for="pl-llm-url">LLM Base URL</label>
+            <input id="pl-llm-url" type="text" value=${p.llmBaseUrl}
+                   onInput=${(e) => p.setLlmBaseUrl(e.target.value)}
+                   placeholder="http://host:9090/v1" />
+            <div class="hint">Any OpenAI-compatible chat-completions server.</div>
+          </div>
+          <div class="field">
+            <label for="pl-llm-model">Model</label>
+            <input id="pl-llm-model" type="text" value=${p.llmModel}
+                   onInput=${(e) => p.setLlmModel(e.target.value)}
+                   placeholder="model id served by that endpoint" />
+          </div>
+          <div class="field">
+            <label for="pl-llm-key">API Key (optional)</label>
+            <input id="pl-llm-key" type="password" value=${p.llmApiKey}
+                   onInput=${(e) => p.setLlmApiKey(e.target.value)} autocomplete="off" />
+          </div>
+          <div class="field">
+            <label for="pl-llm-prompt">System Prompt</label>
+            <textarea id="pl-llm-prompt" rows="6" value=${p.llmPrompt}
+                      onInput=${(e) => p.setLlmPrompt(e.target.value)}></textarea>
+          </div>
+
+          <div class="field" style="margin-top:8px"><label style="margin-top:0">Text-to-speech (OmniVoiceTTS)</label></div>
+          <div class="field">
+            <label for="pl-tts-url">TTS Base URL</label>
+            <input id="pl-tts-url" type="text" value=${p.ttsBaseUrl}
+                   onInput=${(e) => p.setTtsBaseUrl(e.target.value)}
+                   placeholder="http://host:7861" />
+          </div>
+          <div class="field">
+            <label for="pl-tts-key">API Key (optional)</label>
+            <input id="pl-tts-key" type="password" value=${p.ttsApiKey}
+                   onInput=${(e) => p.setTtsApiKey(e.target.value)} autocomplete="off" />
+          </div>
+          <div class="field">
+            <label>Voice mode</label>
+            <div class="tabs" style="border-bottom:none; margin-bottom:0;">
+              ${PIPELINE_TTS_MODES.map((m) => html`
+                <button type="button" class=${"tab" + (p.ttsMode === m.id ? " active" : "")}
+                        onClick=${() => p.setTtsMode(m.id)}>${m.label}</button>
+              `)}
+            </div>
+          </div>
+
+          ${p.ttsMode === "default" ? html`
+            <div class="field">
+              <label for="pl-tts-voice">Voice</label>
+              <select id="pl-tts-voice" value=${p.ttsVoice} onChange=${(e) => p.setTtsVoice(e.target.value)}>
+                <option value="">(server default)</option>
+                ${voices.filter((v) => v.id !== "voice-design" && v.id !== "voice-clone").map((v) => html`
+                  <option value=${v.id}>${v.name || v.id}${v.profile_type ? ` (${v.profile_type})` : ""}</option>
+                `)}
+              </select>
+              ${p.ttsVoices.status === "error" ? html`<div class="hint" style="color:var(--danger)">Couldn't list voices: ${p.ttsVoices.error}</div>` : null}
+            </div>
+          ` : null}
+
+          ${p.ttsMode === "design" ? html`
+            ${categories.length === 0 ? html`<div class="hint">${p.ttsDesignOptions.status === "error" ? `Couldn't load design options: ${p.ttsDesignOptions.error}` : "Loading design options…"}</div>` : null}
+            ${categories.map((cat) => html`
+              <div class="field">
+                <label>${cat.label}</label>
+                <select value=${p.designSelections[cat.id] || "No preference"}
+                        onChange=${(e) => p.setDesignValue(cat.id, e.target.value)}>
+                  <option value="No preference">No preference</option>
+                  ${cat.options.map((o) => html`<option value=${o}>${o}</option>`)}
+                </select>
+                ${cat.note ? html`<div class="hint">${cat.note}</div>` : null}
+              </div>
+            `)}
+          ` : null}
+
+          ${p.ttsMode === "clone" ? html`
+            <div class="field">
+              <label for="pl-clone-file">Reference audio sample</label>
+              <input id="pl-clone-file" type="file" accept="audio/*"
+                     onChange=${(e) => p.onUploadReference(e.target.files && e.target.files[0])} />
+              ${p.cloneUploadStatus === "uploading" ? html`<div class="hint">Uploading…</div>` : null}
+              ${p.cloneUploadStatus === "ok" ? html`<div class="hint" style="color:var(--ok)">Uploaded: ${p.cloneRefName}</div>` : null}
+              ${p.cloneUploadStatus === "error" ? html`<div class="hint" style="color:var(--danger)">Upload failed: ${p.cloneUploadError}</div>` : null}
+            </div>
+            <div class="field">
+              <label for="pl-clone-text">Reference transcript</label>
+              <textarea id="pl-clone-text" rows="3" value=${p.cloneRefText}
+                        onInput=${(e) => p.setCloneRefText(e.target.value)}
+                        placeholder="Exact words spoken in the reference sample (improves clone quality)"></textarea>
+            </div>
+          ` : null}
+
+          <div class="field">
+            <label for="pl-tts-speed">Speed (${p.ttsSpeed})</label>
+            <input id="pl-tts-speed" type="range" min="0.5" max="2.0" step="0.05" value=${p.ttsSpeed}
+                   onInput=${(e) => p.setTtsSpeed(e.target.value)} />
+          </div>
+        </div>
+      `;
+    }
+
     function ConfigCard({
       mics, onStart, disabled, error,
       engine, setEngine,
@@ -688,6 +925,7 @@
       openaiPrompt, setOpenaiPrompt,
       cartesiaKey, setCartesiaKey,
       cartesiaAgentId, setCartesiaAgentId,
+      pipeline,
     }) {
       const avatarOptions = registry.avatars || [];
       const backgroundOptions = registry.backgrounds || [];
@@ -782,6 +1020,8 @@
             </div>
           ` : null}
 
+          ${engine === "pipeline" ? html`<${PipelinePanel} pipeline=${pipeline} />` : null}
+
           <div class="field" style="margin-top:16px;">
             <label for="mic">Microphone</label>
             <select id="mic" value=${micId} onChange=${(e) => setMicId(e.target.value)}>
@@ -798,9 +1038,16 @@
       `;
     }
 
-    function SessionModal({ open, status, micId, mics, onChangeMic, onClose, videoRef, audioRef, audioTrack, muted, onToggleMute }) {
+    function SessionModal({
+      open, status, micId, mics, onChangeMic, onClose, videoRef, audioRef, audioTrack, muted, onToggleMute,
+      transcriptLog, latencies,
+    }) {
       const wrapRef = useRef(null);
       const modalRef = useRef(null);
+      const transcriptRef = useRef(null);
+      useEffect(() => {
+        if (transcriptRef.current) transcriptRef.current.scrollTop = transcriptRef.current.scrollHeight;
+      }, [transcriptLog]);
       useEffect(() => {
         if (!open) return;
         const onKey = (e) => { if (e.key === "Escape") onClose(); };
@@ -872,6 +1119,23 @@
                   </select>
                 </div>
               </div>
+              <div class="transcript-panel">
+                <div class="transcript-log" ref=${transcriptRef}>
+                  ${transcriptLog.length === 0
+                    ? html`<div class="transcript-empty">Transcript will appear here once the conversation starts.</div>`
+                    : transcriptLog.map((e) => html`
+                      <div class=${"transcript-line " + e.role + (e.final ? "" : " pending")} key=${e.id}>
+                        <span class="transcript-role">${e.role === "user" ? "You" : "Assistant"}</span>
+                        <span class="transcript-text">${e.text}${e.final ? "" : " …"}</span>
+                      </div>
+                    `)}
+                </div>
+                <div class="latency-bar">
+                  <span>STT <b>${latencies.stt != null ? Math.round(latencies.stt) + "ms" : "–"}</b></span>
+                  <span>LLM <b>${latencies.llm != null ? Math.round(latencies.llm) + "ms" : "–"}</b></span>
+                  <span>TTS <b>${latencies.tts != null ? Math.round(latencies.tts) + "ms" : "–"}</b></span>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -908,6 +1172,102 @@
       const [openaiPrompt, setOpenaiPrompt] = useLocalStorage("openai_prompt", DEFAULT_OPENAI_PROMPT);
       const [cartesiaKey, setCartesiaKey] = useLocalStorage("cartesia_api_key", "");
       const [cartesiaAgentId, setCartesiaAgentId] = useLocalStorage("cartesia_agent_id", "");
+
+      const [pipelineSttBaseUrl, setPipelineSttBaseUrl] = useLocalStorage("pipeline_stt_base_url", "");
+      const [pipelineSttModel, setPipelineSttModel] = useLocalStorage("pipeline_stt_model", "");
+      const [pipelineSttApiKey, setPipelineSttApiKey] = useLocalStorage("pipeline_stt_api_key", "");
+      const [pipelineLlmBaseUrl, setPipelineLlmBaseUrl] = useLocalStorage("pipeline_llm_base_url", "");
+      const [pipelineLlmModel, setPipelineLlmModel] = useLocalStorage("pipeline_llm_model", "");
+      const [pipelineLlmApiKey, setPipelineLlmApiKey] = useLocalStorage("pipeline_llm_api_key", "");
+      const [pipelineLlmPrompt, setPipelineLlmPrompt] = useLocalStorage("pipeline_llm_prompt", DEFAULT_PIPELINE_PROMPT);
+      const [pipelineTtsBaseUrl, setPipelineTtsBaseUrl] = useLocalStorage("pipeline_tts_base_url", "");
+      const [pipelineTtsApiKey, setPipelineTtsApiKey] = useLocalStorage("pipeline_tts_api_key", "");
+      const [pipelineTtsMode, setPipelineTtsMode] = useLocalStorage("pipeline_tts_mode", "default");
+      const [pipelineTtsVoice, setPipelineTtsVoice] = useLocalStorage("pipeline_tts_voice", "");
+      const [pipelineTtsSpeed, setPipelineTtsSpeed] = useLocalStorage("pipeline_tts_speed", "1.0");
+      const [pipelineDesignSelections, setPipelineDesignSelections] =
+        useLocalStorageJSON("pipeline_design_selections", {});
+      const [pipelineCloneRefText, setPipelineCloneRefText] = useLocalStorage("pipeline_clone_ref_text", "");
+      const [pipelineCloneRefPath, setPipelineCloneRefPath] = useLocalStorage("pipeline_clone_ref_path", "");
+      const [pipelineCloneRefName, setPipelineCloneRefName] = useLocalStorage("pipeline_clone_ref_name", "");
+      const [cloneUploadStatus, setCloneUploadStatus] = useState("idle");
+      const [cloneUploadError, setCloneUploadError] = useState(null);
+
+      // Prefill pipeline base URLs from server-side env defaults once, but
+      // only into fields the user hasn't already set (so a saved edit is
+      // never clobbered by a later reload).
+      useEffect(() => {
+        (async () => {
+          try {
+            const r = await fetch("/pipeline/defaults");
+            if (!r.ok) return;
+            const d = await r.json();
+            if (!pipelineSttBaseUrl && d.stt_base_url) setPipelineSttBaseUrl(d.stt_base_url);
+            if (!pipelineLlmBaseUrl && d.llm_base_url) setPipelineLlmBaseUrl(d.llm_base_url);
+            if (!pipelineTtsBaseUrl && d.tts_base_url) setPipelineTtsBaseUrl(d.tts_base_url);
+          } catch (e) {
+            log("pipeline defaults fetch failed:", e.message || e);
+          }
+        })();
+        // eslint-disable-next-line
+      }, []);
+
+      const pipelineSttBaseUrlDebounced = useDebouncedValue(pipelineSttBaseUrl.trim(), 600);
+      const pipelineTtsBaseUrlDebounced = useDebouncedValue(pipelineTtsBaseUrl.trim(), 600);
+      const sttModels = useJsonFetch(
+        pipelineSttBaseUrlDebounced ? `/pipeline/stt/models?base_url=${encodeURIComponent(pipelineSttBaseUrlDebounced)}` : ""
+      );
+      const ttsVoices = useJsonFetch(
+        pipelineTtsBaseUrlDebounced ? `/pipeline/tts/voices?base_url=${encodeURIComponent(pipelineTtsBaseUrlDebounced)}` : ""
+      );
+      const ttsDesignOptions = useJsonFetch(
+        pipelineTtsBaseUrlDebounced ? `/pipeline/tts/voice-design-options?base_url=${encodeURIComponent(pipelineTtsBaseUrlDebounced)}` : ""
+      );
+
+      const uploadReferenceAudio = useCallback(async (file) => {
+        if (!file) return;
+        setCloneUploadStatus("uploading");
+        setCloneUploadError(null);
+        try {
+          const fd = new FormData();
+          fd.append("base_url", pipelineTtsBaseUrl.trim());
+          if (pipelineTtsApiKey.trim()) fd.append("api_key", pipelineTtsApiKey.trim());
+          fd.append("file", file);
+          const r = await fetch("/pipeline/tts/upload-reference", { method: "POST", body: fd });
+          if (!r.ok) throw new Error(`${r.status}: ${await r.text()}`);
+          const data = await r.json();
+          setPipelineCloneRefPath(data.path);
+          setPipelineCloneRefName(file.name);
+          setCloneUploadStatus("ok");
+        } catch (e) {
+          setCloneUploadStatus("error");
+          setCloneUploadError(e.message || String(e));
+        }
+      }, [pipelineTtsBaseUrl, pipelineTtsApiKey]);
+
+      const pipelinePanelProps = {
+        sttBaseUrl: pipelineSttBaseUrl, setSttBaseUrl: setPipelineSttBaseUrl,
+        sttModel: pipelineSttModel, setSttModel: setPipelineSttModel,
+        sttApiKey: pipelineSttApiKey, setSttApiKey: setPipelineSttApiKey,
+        sttModels,
+        llmBaseUrl: pipelineLlmBaseUrl, setLlmBaseUrl: setPipelineLlmBaseUrl,
+        llmModel: pipelineLlmModel, setLlmModel: setPipelineLlmModel,
+        llmApiKey: pipelineLlmApiKey, setLlmApiKey: setPipelineLlmApiKey,
+        llmPrompt: pipelineLlmPrompt, setLlmPrompt: setPipelineLlmPrompt,
+        ttsBaseUrl: pipelineTtsBaseUrl, setTtsBaseUrl: setPipelineTtsBaseUrl,
+        ttsApiKey: pipelineTtsApiKey, setTtsApiKey: setPipelineTtsApiKey,
+        ttsMode: pipelineTtsMode, setTtsMode: setPipelineTtsMode,
+        ttsVoice: pipelineTtsVoice, setTtsVoice: setPipelineTtsVoice,
+        ttsSpeed: pipelineTtsSpeed, setTtsSpeed: setPipelineTtsSpeed,
+        ttsVoices, ttsDesignOptions,
+        designSelections: pipelineDesignSelections,
+        setDesignValue: (catId, value) => setPipelineDesignSelections((prev) => ({ ...prev, [catId]: value })),
+        cloneRefText: pipelineCloneRefText, setCloneRefText: setPipelineCloneRefText,
+        cloneRefName: pipelineCloneRefName,
+        cloneUploadStatus, cloneUploadError,
+        onUploadReference: uploadReferenceAudio,
+      };
+
       const [micId, setMicId] = useState("");
       const [open, setOpen] = useState(false);
       const [status, setStatus] = useState("connecting");
@@ -915,6 +1275,8 @@
       const [active, setActive] = useState(false);
       const [muted, setMuted] = useState(false);
       const [startError, setStartError] = useState(null);
+      const [transcriptLog, setTranscriptLog] = useState([]);
+      const [latencies, setLatencies] = useState({ stt: null, llm: null, tts: null });
 
       const toggleMute = useCallback(() => {
         setMuted((m) => {
@@ -931,6 +1293,7 @@
       const pcRef = useRef(null);
       const senderRef = useRef(null);
       const streamRef = useRef(null);
+      const dcRef = useRef(null);
 
       useEffect(() => { if (!micId && mics.length) setMicId(mics[0].deviceId); }, [mics]);
       useEffect(() => {
@@ -949,13 +1312,62 @@
 
       const teardown = useCallback(() => {
         try { pcRef.current?.close(); } catch {}
+        try { dcRef.current?.close(); } catch {}
         if (streamRef.current) for (const t of streamRef.current.getTracks()) t.stop();
         pcRef.current = null;
+        dcRef.current = null;
         senderRef.current = null;
         streamRef.current = null;
         setAudioTrack(null);
         if (videoRef.current) videoRef.current.srcObject = null;
         if (audioRef.current) audioRef.current.srcObject = null;
+      }, []);
+
+      // Handles JSON messages from the server over the "control" data channel:
+      // streamed transcripts (`ce_events.pipeline.response_transcript_delta`,
+      // `ce_events.realtime.input_transcript`/`response_transcript`) and
+      // per-service latency (`ce_events.pipeline.service_latency`). Any engine
+      // can send these (Realtime sends the two transcript-final events;
+      // Pipeline additionally streams deltas and latency); unrecognized
+      // message types are ignored so this stays forward-compatible.
+      const handleControlMessage = useCallback((msg) => {
+        switch (msg.type) {
+          case "ce_events.realtime.input_transcript":
+            setTranscriptLog((log) => [
+              ...log,
+              { id: `u-${msg.timestamp}-${log.length}`, role: "user", text: msg.transcript, final: true },
+            ]);
+            break;
+          case "ce_events.pipeline.response_transcript_delta":
+            setTranscriptLog((log) => {
+              const last = log[log.length - 1];
+              if (last && last.role === "assistant" && !last.final) {
+                return [...log.slice(0, -1), { ...last, text: last.text + msg.delta }];
+              }
+              return [
+                ...log,
+                { id: `a-${msg.timestamp}-${log.length}`, role: "assistant", text: msg.delta, final: false },
+              ];
+            });
+            break;
+          case "ce_events.realtime.response_transcript":
+            setTranscriptLog((log) => {
+              const last = log[log.length - 1];
+              if (last && last.role === "assistant" && !last.final) {
+                return [...log.slice(0, -1), { ...last, text: msg.transcript, final: true }];
+              }
+              return [
+                ...log,
+                { id: `a-${msg.timestamp}-${log.length}`, role: "assistant", text: msg.transcript, final: true },
+              ];
+            });
+            break;
+          case "ce_events.pipeline.service_latency":
+            setLatencies((l) => ({ ...l, [msg.service]: msg.duration_ms }));
+            break;
+          default:
+            break;
+        }
       }, []);
 
       const stop = useCallback(() => {
@@ -998,8 +1410,72 @@
           if (!agentId) throw new Error("Cartesia agent id is required");
           return { type: "cartesia", api_key: apiKey, agent_id: agentId };
         }
+        if (engine === "pipeline") {
+          const sttBaseUrl = (pipelineSttBaseUrl || "").trim();
+          const sttModel = (pipelineSttModel || "").trim();
+          const llmBaseUrl = (pipelineLlmBaseUrl || "").trim();
+          const llmModel = (pipelineLlmModel || "").trim();
+          const ttsBaseUrl = (pipelineTtsBaseUrl || "").trim();
+          if (!sttBaseUrl) throw new Error("STT base URL is required");
+          if (!sttModel) throw new Error("STT model is required");
+          if (!llmBaseUrl) throw new Error("LLM base URL is required");
+          if (!llmModel) throw new Error("LLM model is required");
+          if (!ttsBaseUrl) throw new Error("TTS base URL is required");
+
+          let voice = pipelineTtsVoice.trim() || null;
+          let instruct = null;
+          let refAudioPath = null;
+          let refText = null;
+          if (pipelineTtsMode === "design") {
+            voice = "voice-design";
+            const categories = (ttsDesignOptions.data && ttsDesignOptions.data.categories) || [];
+            const separator = (ttsDesignOptions.data && ttsDesignOptions.data.separator) || ", ";
+            const picks = categories
+              .map((cat) => pipelineDesignSelections[cat.id])
+              .filter((v) => v && v !== "No preference");
+            instruct = picks.length ? picks.join(separator) : null;
+          } else if (pipelineTtsMode === "clone") {
+            voice = "voice-clone";
+            refAudioPath = pipelineCloneRefPath || null;
+            refText = pipelineCloneRefText.trim() || null;
+            if (!refAudioPath) throw new Error("Upload a reference audio sample for voice cloning");
+            if (!refText) throw new Error("Reference transcript is required for voice cloning");
+          }
+
+          return {
+            type: "pipeline",
+            stt: {
+              base_url: sttBaseUrl,
+              model: sttModel,
+              api_key: pipelineSttApiKey.trim() || null,
+              language: null,
+            },
+            llm: {
+              base_url: llmBaseUrl,
+              model: llmModel,
+              api_key: pipelineLlmApiKey.trim() || null,
+              system_prompt: pipelineLlmPrompt || "",
+            },
+            tts: {
+              base_url: ttsBaseUrl,
+              api_key: pipelineTtsApiKey.trim() || null,
+              voice,
+              instruct,
+              ref_audio_path: refAudioPath,
+              ref_text: refText,
+              language: null,
+              speed: Number(pipelineTtsSpeed) || 1.0,
+            },
+          };
+        }
         throw new Error(`Unknown engine: ${engine}`);
-      }, [engine, openaiKey, openaiModel, openaiVoice, openaiPrompt, cartesiaKey, cartesiaAgentId]);
+      }, [
+        engine, openaiKey, openaiModel, openaiVoice, openaiPrompt, cartesiaKey, cartesiaAgentId,
+        pipelineSttBaseUrl, pipelineSttModel, pipelineSttApiKey,
+        pipelineLlmBaseUrl, pipelineLlmModel, pipelineLlmApiKey, pipelineLlmPrompt,
+        pipelineTtsBaseUrl, pipelineTtsApiKey, pipelineTtsMode, pipelineTtsVoice, pipelineTtsSpeed,
+        pipelineDesignSelections, ttsDesignOptions, pipelineCloneRefPath, pipelineCloneRefText,
+      ]);
 
       const start = useCallback(async () => {
         if (active) return;
@@ -1015,6 +1491,8 @@
         setStatus("connecting");
         setOpen(true);
         setMuted(false);
+        setTranscriptLog([]);
+        setLatencies({ stt: null, llm: null, tts: null });
         try {
           let iceCfg = {};
           try {
@@ -1027,6 +1505,19 @@
             iceTransportPolicy: iceCfg.iceTransportPolicy || "all",
           });
           pcRef.current = pc;
+
+          // Must be created before createOffer() so the SDP offer includes
+          // the data-channel m-line (aiortc only fires "datachannel"
+          // server-side for channels present in the offer/answer exchange).
+          // Used for debug/UI messages only (transcripts, latency) -- never
+          // required for the call itself.
+          const dc = pc.createDataChannel("control", { ordered: true });
+          dcRef.current = dc;
+          dc.onmessage = (ev) => {
+            let msg;
+            try { msg = JSON.parse(ev.data); } catch { return; }
+            handleControlMessage(msg);
+          };
 
           pc.ontrack = (ev) => {
             log("ontrack", ev.track.kind);
@@ -1086,7 +1577,7 @@
           setStartError(e.message || String(e));
           stop();
         }
-      }, [active, micId, avatarId, backgroundId, stop, buildEngineConfig]);
+      }, [active, micId, avatarId, backgroundId, stop, buildEngineConfig, handleControlMessage]);
 
       const switchMic = useCallback(async (deviceId) => {
         setMicId(deviceId);
@@ -1129,6 +1620,7 @@
             openaiPrompt=${openaiPrompt} setOpenaiPrompt=${setOpenaiPrompt}
             cartesiaKey=${cartesiaKey} setCartesiaKey=${setCartesiaKey}
             cartesiaAgentId=${cartesiaAgentId} setCartesiaAgentId=${setCartesiaAgentId}
+            pipeline=${pipelinePanelProps}
             error=${startError}
             disabled=${active} onStart=${start}
           />
@@ -1142,6 +1634,7 @@
           videoRef=${videoRef} audioRef=${audioRef}
           audioTrack=${audioTrack}
           muted=${muted} onToggleMute=${toggleMute}
+          transcriptLog=${transcriptLog} latencies=${latencies}
         />
       `;
     }

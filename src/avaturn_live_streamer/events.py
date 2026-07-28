@@ -258,6 +258,37 @@ class ResponseTranscript(BaseModel):
     timestamp: float
 
 
+class ResponseTranscriptDelta(BaseModel):
+    """Incremental chunk of the AI response transcript as the LLM streams it.
+
+    Pipeline CE event, published per-token so the UI can show the assistant's
+    reply appearing live instead of waiting for `ResponseTranscript`.
+    """
+
+    type: Literal["ce_events.pipeline.response_transcript_delta"] = (
+        "ce_events.pipeline.response_transcript_delta"
+    )
+    delta: str
+    timestamp: float
+
+
+ServiceName = Literal["stt", "llm", "tts"]
+
+
+class ServiceLatencyMeasured(BaseModel):
+    """Latency of one backend call. Pipeline CE event, for debugging.
+
+    `duration_ms` is a round-trip time for STT (whole transcription call) and
+    a time-to-first-chunk for LLM/TTS (streaming calls), since that's the
+    number that actually reflects perceived responsiveness for each.
+    """
+
+    type: Literal["ce_events.pipeline.service_latency"] = "ce_events.pipeline.service_latency"
+    service: ServiceName
+    duration_ms: float
+    timestamp: float
+
+
 # Event union types
 PlaybackEvents = (
     SegmentPlaybackStarted
@@ -265,5 +296,5 @@ PlaybackEvents = (
     | SegmentPlaybackInterrupted
     | SegmentPlaybackCancelled
 )
-TranscriptEvents = InputTranscript | ResponseTranscript
-StreamEvents = PlaybackEvents | TranscriptEvents
+TranscriptEvents = InputTranscript | ResponseTranscript | ResponseTranscriptDelta
+StreamEvents = PlaybackEvents | TranscriptEvents | ServiceLatencyMeasured

@@ -14,16 +14,17 @@ applies the hybrid nominal/wall-clock rule); the track does not re-stamp.
 
 import asyncio
 import fractions
-from typing import Literal
+import json
+from typing import Any, Literal
 
 import av
 import numpy as np
-from aiortc import MediaStreamTrack, RTCPeerConnection
+from aiortc import MediaStreamTrack, RTCDataChannel, RTCPeerConnection
 from aiortc.mediastreams import MediaStreamError
 from av.frame import Frame as AvFrame
 
-from avaturn_live_streamer.core.logs import get_logger
 from avaturn_live_streamer import constant
+from avaturn_live_streamer.core.logs import get_logger
 from avaturn_live_streamer.speech.speech_buffer import SpeechBuffer
 
 _LOGGER = get_logger()
@@ -106,11 +107,13 @@ class LocalRTC:
         self._inbound_audio: asyncio.Queue[SpeechBuffer] = asyncio.Queue(maxsize=600)
         self._connection_state: ConnectionState = "new"
         self._state_waiters: list[asyncio.Future[ConnectionState]] = []
+        self._control_channel: RTCDataChannel | None = None
 
         pc.addTrack(self._video_track)
         pc.addTrack(self._audio_track)
         pc.on("connectionstatechange", self._on_state_change)
         pc.on("track", self._on_track)
+        pc.on("datachannel", self._on_datachannel)
 
     def _on_state_change(self) -> None:
         state: ConnectionState = self.pc.connectionState  # pyright: ignore [reportAssignmentType]
@@ -128,6 +131,13 @@ class LocalRTC:
             return
         _LOGGER.info("localrtc inbound audio track attached")
         asyncio.create_task(self._consume_inbound_audio(track))
+
+    def _on_datachannel(self, channel: RTCDataChannel) -> None:
+        # The browser creates this (see `local_stream_ui.html`'s `pc.createDataChannel("control")`)
+        # before the offer, so it's already negotiated by the time we get here.
+        # Only one is expected; a later one (e.g. a reconnect) simply replaces it.
+        _LOGGER.info("localrtc data channel open", label=channel.label)
+        self._control_channel = channel
 
     async def _consume_inbound_audio(self, track: MediaStreamTrack) -> None:
         target_sr = constant.NATIVE_SPEECH_SAMPLE_RATE
@@ -193,6 +203,18 @@ class LocalRTC:
 
     async def recv_audio_chunk(self) -> SpeechBuffer:
         return await self._inbound_audio.get()
+
+    def send_json(self, payload: dict[str, Any]) -> None:
+        """Best-effort send to the browser's "control" data channel.
+
+        No-op if the browser never created that channel or it isn't open yet
+        -- debug/UI-only messages (transcripts, latency) shouldn't block or
+        error out the pipeline over a channel the browser didn't ask for.
+        """
+        channel = self._control_channel
+        if channel is None or channel.readyState != "open":
+            return
+        channel.send(json.dumps(payload))
 
     async def close(self) -> None:
         await self.pc.close()

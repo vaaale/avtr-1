@@ -27,7 +27,7 @@ import httpx
 import typer
 import uvicorn
 from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
@@ -41,6 +41,7 @@ from avaturn_live_streamer.conversation_engines.builders import (
     EngineOptions,
     build_engine,
 )
+from avaturn_live_streamer.conversation_engines.clients.tts_client import OmniVoiceTtsClient
 from avaturn_live_streamer.event_bus import EventBus
 from avaturn_live_streamer.events import Shutdown
 from avaturn_live_streamer.localrtc import (
@@ -236,6 +237,88 @@ def _make_app(
             if isinstance(backgrounds_list, list):
                 result["backgrounds"] = [str(b) for b in backgrounds_list]
         return result
+
+    @app.get("/pipeline/defaults")
+    async def pipeline_defaults() -> dict[str, str]:
+        """Non-secret default endpoints for the pipeline engine's UI fields."""
+        cfg = get_config()
+        return {
+            "stt_base_url": cfg.pipeline_stt_base_url,
+            "llm_base_url": cfg.pipeline_llm_base_url,
+            "tts_base_url": cfg.pipeline_tts_base_url,
+        }
+
+    @app.get("/pipeline/tts/voices")
+    async def pipeline_tts_voices(base_url: str, api_key: str | None = None) -> dict[str, object]:
+        """Proxy of the OmniVoiceTTS `/tts/voices` endpoint.
+
+        Proxied (rather than called directly from the browser) so the
+        pipeline engine's own TTS client stays the single place that knows
+        the OmniVoiceTTS API shape.
+        """
+        client = OmniVoiceTtsClient(base_url=base_url, api_key=api_key)
+        try:
+            voices = await client.list_voices()
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"tts voices failed: {exc}") from exc
+        finally:
+            await client.aclose()
+        return {"voices": [v.model_dump() for v in voices]}
+
+    @app.get("/pipeline/tts/voice-design-options")
+    async def pipeline_tts_voice_design_options(
+        base_url: str, api_key: str | None = None
+    ) -> dict[str, object]:
+        client = OmniVoiceTtsClient(base_url=base_url, api_key=api_key)
+        try:
+            options = await client.voice_design_options()
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502, detail=f"tts voice-design options failed: {exc}"
+            ) from exc
+        finally:
+            await client.aclose()
+        return options.model_dump()
+
+    @app.post("/pipeline/tts/upload-reference")
+    async def pipeline_tts_upload_reference(
+        base_url: Annotated[str, Form()],
+        file: Annotated[UploadFile, File()],
+        api_key: Annotated[str | None, Form()] = None,
+    ) -> dict[str, str]:
+        """Upload a voice-clone reference sample, returning its server-side
+        path for use as `ref_audio` on subsequent TTS calls.
+
+        OmniVoiceTTS only accepts `ref_audio` as a path already inside its
+        safe-root allowlist, so cloning is always this upload-then-refer
+        two-step (see `OmniVoiceTtsClient.upload_reference_audio`).
+        """
+        client = OmniVoiceTtsClient(base_url=base_url, api_key=api_key)
+        try:
+            data = await file.read()
+            path = await client.upload_reference_audio(
+                file.filename or "reference.wav",
+                data,
+                file.content_type or "application/octet-stream",
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"tts upload failed: {exc}") from exc
+        finally:
+            await client.aclose()
+        return {"path": path}
+
+    @app.get("/pipeline/stt/models")
+    async def pipeline_stt_models(base_url: str, api_key: str | None = None) -> dict[str, object]:
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        try:
+            async with httpx.AsyncClient(base_url=base_url.rstrip("/"), timeout=10.0) as http:
+                r = await http.get("/v1/models", headers=headers)
+                r.raise_for_status()
+                data = r.json()
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"stt models failed: {exc}") from exc
+        models = [str(m["id"]) for m in data.get("data", []) if m.get("id")]
+        return {"models": models}
 
     @app.get("/ice-servers")
     async def ice_servers_route() -> dict[str, object]:

@@ -15,10 +15,12 @@ env file is read.
 
 Run via the streamer env:
     pixi run -e streamer python scripts/run_local_stream.py
+    pixi run interactive-demo --port 9000
 """
 
 from __future__ import annotations
 
+import argparse
 import logging
 import os
 import signal
@@ -43,6 +45,29 @@ load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 def _env_int(name: str, default: int) -> int:
     raw = os.environ.get(name)
     return int(raw) if raw else default
+
+
+def _parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="Streamer port the browser connects to (default: $STREAMER_PORT or 7860)",
+    )
+    parser.add_argument(
+        "--host",
+        type=str,
+        default=None,
+        help="Streamer bind host (default: $STREAMER_HOST or 127.0.0.1)",
+    )
+    parser.add_argument(
+        "--renderer-port",
+        type=int,
+        default=None,
+        help="Renderer subprocess port (default: $RENDERER_PORT or 8000)",
+    )
+    return parser.parse_args()
 
 
 def _start_renderer(port: int) -> subprocess.Popen[bytes]:
@@ -137,9 +162,12 @@ def main() -> int:
         format="%(asctime)s %(levelname)s orchestrator: %(message)s",
     )
 
-    host = os.environ.get("STREAMER_HOST", "127.0.0.1")
-    port = _env_int("STREAMER_PORT", 7860)
-    renderer_port = _env_int("RENDERER_PORT", 8000)
+    args = _parse_args()
+    host = args.host or os.environ.get("STREAMER_HOST", "127.0.0.1")
+    port = args.port if args.port is not None else _env_int("STREAMER_PORT", 7860)
+    renderer_port = (
+        args.renderer_port if args.renderer_port is not None else _env_int("RENDERER_PORT", 8000)
+    )
 
     renderer = _start_renderer(renderer_port)
     streamer: subprocess.Popen[bytes] | None = None

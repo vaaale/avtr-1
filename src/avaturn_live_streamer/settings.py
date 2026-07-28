@@ -47,7 +47,15 @@ class Config(BaseSettings):
     )
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
 
+    # Non-secret default endpoints for the "pipeline" (separate STT/LLM/TTS)
+    # conversation engine, surfaced to the browser via `/pipeline/defaults` so
+    # the UI can prefill fields without hardcoding anyone's private URLs into
+    # the committed frontend. All overridable per-session in the browser.
+    pipeline_stt_base_url: str = Field(default="", validation_alias=AliasChoices("STT_BASE_URL"))
+    pipeline_llm_base_url: str = Field(default="", validation_alias=AliasChoices("LLM_BASE_URL"))
+    pipeline_tts_base_url: str = Field(default="", validation_alias=AliasChoices("TTS_BASE_URL"))
 
-@lru_cache()
+
+@lru_cache
 def get_config() -> Config:
     return Config()

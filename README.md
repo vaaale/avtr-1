@@ -92,6 +92,10 @@ pixi run build-trt-engines-hubert
 ```bash
 pixi run interactive-demo
 ```
+Pass `--port` to choose the port the browser connects to (default 7860; also settable via `STREAMER_PORT`). `--host` and `--renderer-port` are available too:
+```bash
+pixi run interactive-demo --port 9000
+```
 
 
 ### Run offline generation

@@ -3,13 +3,14 @@
 
 """Worklet bridging the event bus to a local WebRTC peer (aiortc-backed).
 
-Parallel to `worklets/rtc.py`'s `RTCWorklet` but for `LocalRTC`. Drops the
-outbound SDK-message bridge (out of scope for local dev) and pulls inbound
+Parallel to `worklets/rtc.py`'s `RTCWorklet` but for `LocalRTC`. Pulls inbound
 audio push-style from `LocalRTC.recv_audio_chunk` instead of polling Daily's
 speaker device.
 
 Video frames carry their audio (`Frame.audio`), so both go out via the same
-worker.
+worker. A lightweight outbound relay (`_client_relay_worker`) forwards
+transcript/latency debug events to the browser's data channel -- see
+`LocalRTC.send_json`.
 """
 
 import math
@@ -20,14 +21,18 @@ import av
 import numpy as np
 from attrs import define
 
-from avaturn_live_streamer.core.logs import get_logger
 from avaturn_live_streamer import constant
-from avaturn_live_streamer.constant import FRAME_DURATION, VIDEO_FPS, VIDEO_RESOLUTION
 from avaturn_live_streamer.clocks import StreamClocks
+from avaturn_live_streamer.constant import FRAME_DURATION, VIDEO_FPS, VIDEO_RESOLUTION
+from avaturn_live_streamer.core.logs import get_logger
 from avaturn_live_streamer.event_bus import EventBus
 from avaturn_live_streamer.events import (
+    InputTranscript,
     ParticipantJoined,
     ParticipantLeft,
+    ResponseTranscript,
+    ResponseTranscriptDelta,
+    ServiceLatencyMeasured,
     Shutdown,
     StreamEnded,
     StreamStarted,
@@ -72,6 +77,7 @@ class LocalRTCWorklet:
             main_task = tg.create_task(self._video_to_peer_worker(bus.clone(), clocks))
             lifecycle_task = tg.create_task(self._participant_lifecycle_worker(bus.clone()))
             user_audio_task = tg.create_task(self._read_user_audio_loop(bus, clocks))
+            relay_task = tg.create_task(self._client_relay_worker(bus.clone()))
             bus.ready()
 
             await bus.publish(ParticipantJoined(participant_id="local"))
@@ -85,6 +91,28 @@ class LocalRTCWorklet:
             # it explicitly unless it already returned naturally.
             if not lifecycle_task.done():
                 await cancel_and_wait_completion(lifecycle_task)
+            if not relay_task.done():
+                await cancel_and_wait_completion(relay_task)
+
+    async def _client_relay_worker(self, bus: EventBus) -> None:
+        """Forward transcript/latency debug events to the browser's data channel.
+
+        Best-effort and one-way: `LocalRTC.send_json` no-ops if the browser
+        never opened a "control" channel. Not part of the audio/video
+        pipeline, so a missing channel never affects playback.
+        """
+        async with bus.subscribe(
+            InputTranscript,
+            ResponseTranscript,
+            ResponseTranscriptDelta,
+            ServiceLatencyMeasured,
+            Shutdown,
+        ) as sub:
+            bus.ready()
+            async for event in sub:
+                if isinstance(event, Shutdown):
+                    return
+                self._peer.send_json(event.model_dump())
 
     @async_log_entry_exit
     async def _video_to_peer_worker(self, bus: EventBus, clocks: StreamClocks) -> None:
