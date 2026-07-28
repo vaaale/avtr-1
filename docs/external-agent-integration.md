@@ -44,10 +44,11 @@ Your agent                         Avatar server
    -> video + avatar-voice tracks start arriving
 6. Connect WebSocket /agent/audio
    Header: Authorization: Bearer <AGENT_API_TOKEN>
-7. Send {"type": "session_start", "sample_rate": 24000}   (optional)
+7. Send {"type": "session_start", "sample_rate": 24000, "format": "pcm16"}   (optional)
 8. For each utterance you speak:
      Send {"type": "turn_start"}
-     Send binary PCM16LE mono frames as you synthesize them
+     Send binary audio frames as you synthesize them
+       (PCM16LE mono, or a continuous MP3 byte stream if format is "mp3")
      Send {"type": "turn_end"}
 9. To interrupt playback immediately (barge-in): {"type": "interrupt"}
 ```
@@ -140,30 +141,40 @@ Two frame types on the same socket:
 
 | Message | Meaning |
 |---|---|
-| `{"type": "session_start", "sample_rate": 24000}` | Optional, send once, right after connecting. Declares the sample rate of the PCM you'll send. Defaults to 24000 Hz if you never send this. |
+| `{"type": "session_start", "sample_rate": 24000, "format": "pcm16"}` | Optional, send once, right after connecting. `sample_rate` and `format` both have defaults (see below) — omit either field, or the whole message, to accept them. |
 | `{"type": "turn_start"}` | Begin a new utterance. Opens a new avatar-speech segment. |
 | `{"type": "turn_end"}` | End the current utterance. Closes the segment. |
 | `{"type": "interrupt"}` | Barge-in: immediately stop and discard whatever the avatar is currently playing (closes any open segment first, then clears playback). Send this the moment your own system detects the user interrupting. |
 
-**Binary frames** — raw audio:
+**Binary frames** — audio, in whichever format you declared in `session_start`:
 
-- 16-bit signed PCM, **little-endian**, **mono**, no container/header (not
-  WAV, not MP3 — just the raw samples) at the sample rate you declared in
-  `session_start`.
+- **`format: "pcm16"` (the default)** — 16-bit signed PCM, **little-endian**,
+  **mono**, no container/header (just raw samples) at the `sample_rate` you
+  declared. Any sample rate works (the server resamples internally);
+  matching the server's native 24000 Hz avoids that resampling step.
+- **`format: "mp3"`** — send a continuous MP3 byte stream for the turn (the
+  same shape OmniVoiceTTS's own `/tts/stream-chunks` endpoint produces:
+  encoder frames written progressively, not one MP3 file per WebSocket
+  message). Decoded server-side as it arrives, so you don't need to buffer
+  a whole utterance before sending. `sample_rate` from `session_start` is
+  ignored for this format — MP3 is self-describing.
 - Send only between a `turn_start` and the matching `turn_end`. Audio sent
   outside an open turn is silently dropped (and logged server-side) — always
   wrap your audio in `turn_start`/`turn_end`.
-- Chunk size is up to you; there's no framing/length-prefix needed since each
-  WebSocket message is already a discrete frame. Smaller chunks (tens of
-  milliseconds) give lower end-to-end latency than one giant per-turn blob,
-  since the server starts rendering/playing back as chunks arrive rather
-  than waiting for the whole utterance.
-- Any sample rate works (the server resamples internally); matching the
-  server's native 24000 Hz avoids that resampling step.
+- Chunk size (how much audio per WebSocket binary message) is up to you either
+  way; there's no framing/length-prefix needed since each WebSocket message is
+  already a discrete frame. Smaller chunks (tens of milliseconds of audio, or
+  just "whatever your encoder flushes at a time" for MP3) give lower
+  end-to-end latency than one giant per-turn blob, since the server starts
+  rendering/playing back as chunks arrive rather than waiting for the whole
+  utterance.
 
 Sending a second `turn_start` without a `turn_end` in between auto-closes the
 previous turn first (a safety net) — but don't rely on this; always send
-`turn_end` when you're done speaking.
+`turn_end` when you're done speaking. For an MP3 turn, `turn_end`/`interrupt`
+also flushes the decoder before the segment is considered closed, so audio
+already sent is never lost even if you end the turn immediately after your
+last write.
 
 ## Reconnecting
 
@@ -240,6 +251,10 @@ async def main():
 
 asyncio.run(main())
 ```
+
+To send MP3 instead of raw PCM, change the `session_start` message to
+`{"type": "session_start", "format": "mp3"}` and write your encoder's output
+bytes to the WebSocket in place of `pcm_chunk` above — no other change needed.
 
 ## Server-side setup checklist
 

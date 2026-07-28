@@ -11,9 +11,12 @@ auth check and hands the connection to `attach_websocket`) and drives the
 avatar directly from the audio it sends.
 
 Wire protocol: JSON text frames for control, binary frames for audio.
-    -> {"type": "session_start", "sample_rate": 24000}   (optional; defaults to NATIVE_SPEECH_SAMPLE_RATE)
+    -> {"type": "session_start", "sample_rate": 24000, "format": "pcm16"}
+       (optional; sample_rate defaults to NATIVE_SPEECH_SAMPLE_RATE, format to
+       "pcm16". `sample_rate` only applies to "pcm16" -- MP3 is self-describing.)
     -> {"type": "turn_start"}
-    -> <binary PCM16 mono frames at the negotiated sample_rate>
+    -> <binary frames: PCM16 mono at the negotiated sample_rate, or a
+        continuous MP3 byte stream if format is "mp3">
     -> {"type": "turn_end"}
     -> {"type": "interrupt"}   (barge-in: stop current playback immediately)
 
@@ -32,13 +35,15 @@ isn't supported -- this engine has no TTS of its own to inject text into.
 import asyncio
 import contextlib
 import json
-from typing import Any
+from collections.abc import AsyncIterator
+from typing import Any, Literal
 
 import attrs
 from fastapi import WebSocket, WebSocketDisconnect
 
 from avaturn_live_streamer import constant
 from avaturn_live_streamer.clocks import StreamClocks
+from avaturn_live_streamer.conversation_engines.audio_codec import decode_mp3_stream
 from avaturn_live_streamer.conversation_engines.configs import (
     ExternalAgentConversationEngineConfig,
 )
@@ -57,6 +62,53 @@ from avaturn_live_streamer.speech.speech_buffer import SpeechBuffer
 from avaturn_live_streamer.utils.exceptions import async_log_entry_exit
 
 _LOGGER = get_logger()
+
+AudioFormat = Literal["pcm16", "mp3"]
+
+
+class _Mp3TurnDecoder:
+    """Feeds a per-turn MP3 byte stream through `decode_mp3_stream`, publishing
+    each decoded PCM chunk for `segment_id` as it becomes available.
+
+    Push-based (`feed`/`finish`) because bytes arrive one WebSocket frame at a
+    time from `attach_websocket`'s receive loop, not as a ready-made async
+    iterator; the queue below is the bridge between the two.
+    """
+
+    def __init__(self, bus: EventBus, segment_id: SegmentId) -> None:
+        self._queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self._task = asyncio.create_task(self._run(bus, segment_id))
+
+    async def _iter_input(self) -> AsyncIterator[bytes]:
+        while (chunk := await self._queue.get()) is not None:
+            yield chunk
+
+    async def _run(self, bus: EventBus, segment_id: SegmentId) -> None:
+        try:
+            async for pcm_chunk in decode_mp3_stream(self._iter_input()):
+                await bus.publish(SegmentChunkGenerated(segment_id=segment_id, buffer=pcm_chunk))
+        except Exception:
+            # A malformed MP3 turn shouldn't take down the whole connection --
+            # log and let the turn end up with whatever audio decoded so far.
+            _LOGGER.exception(
+                "external_agent: mp3 decode failed for segment", segment_id=segment_id
+            )
+
+    def feed(self, raw_bytes: bytes) -> None:
+        self._queue.put_nowait(raw_bytes)
+
+    async def finish(self) -> None:
+        """Signal end of input and wait for all buffered audio to be published."""
+        self._queue.put_nowait(None)
+        await self._task
+
+
+@attrs.define
+class _ConnectionState:
+    sample_rate: int = constant.NATIVE_SPEECH_SAMPLE_RATE
+    audio_format: AudioFormat = "pcm16"
+    segment_id: SegmentId | None = None
+    mp3_decoder: _Mp3TurnDecoder | None = None
 
 
 @attrs.define
@@ -80,62 +132,70 @@ class ExternalAgentClient:
                 await self._websocket.close()
         self._websocket = websocket
 
-        sample_rate = constant.NATIVE_SPEECH_SAMPLE_RATE
-        segment_id: SegmentId | None = None
+        state = _ConnectionState()
         try:
             while True:
                 message = await websocket.receive()
                 if message["type"] == "websocket.disconnect":
                     break
                 if (text := message.get("text")) is not None:
-                    segment_id, sample_rate = await self._handle_control_message(
-                        json.loads(text), segment_id, sample_rate
-                    )
+                    await self._handle_control_message(json.loads(text), state)
                 elif (raw_bytes := message.get("bytes")) is not None:
-                    segment_id = await self._handle_audio_bytes(raw_bytes, segment_id, sample_rate)
+                    await self._handle_audio_bytes(raw_bytes, state)
         except WebSocketDisconnect:
             pass
         finally:
-            if segment_id is not None:
-                await self._bus.publish(SegmentGenerationCompleted(segment_id=segment_id))
+            await self._close_current_turn(state)
             if self._websocket is websocket:
                 self._websocket = None
 
-    async def _handle_control_message(
-        self, event: dict[str, Any], segment_id: SegmentId | None, sample_rate: int
-    ) -> tuple[SegmentId | None, int]:
+    async def _close_current_turn(self, state: _ConnectionState) -> None:
+        if state.segment_id is None:
+            return
+        if state.mp3_decoder is not None:
+            await state.mp3_decoder.finish()
+            state.mp3_decoder = None
+        await self._bus.publish(SegmentGenerationCompleted(segment_id=state.segment_id))
+        state.segment_id = None
+
+    async def _handle_control_message(self, event: dict[str, Any], state: _ConnectionState) -> None:
         match event.get("type"):
             case "session_start":
-                sample_rate = int(event.get("sample_rate") or sample_rate)
+                state.sample_rate = int(event.get("sample_rate") or state.sample_rate)
+                audio_format = event.get("format", "pcm16")
+                if audio_format not in ("pcm16", "mp3"):
+                    _LOGGER.warning(
+                        "external_agent: unknown audio format, defaulting to pcm16",
+                        format=audio_format,
+                    )
+                    audio_format = "pcm16"
+                state.audio_format = audio_format
             case "turn_start":
-                if segment_id is not None:
-                    await self._bus.publish(SegmentGenerationCompleted(segment_id=segment_id))
-                segment_id = make_segment_id()
-                await self._bus.publish(SegmentGenerationStarted(segment_id=segment_id))
+                await self._close_current_turn(state)
+                state.segment_id = make_segment_id()
+                await self._bus.publish(SegmentGenerationStarted(segment_id=state.segment_id))
+                if state.audio_format == "mp3":
+                    state.mp3_decoder = _Mp3TurnDecoder(self._bus, state.segment_id)
             case "turn_end":
-                if segment_id is not None:
-                    await self._bus.publish(SegmentGenerationCompleted(segment_id=segment_id))
-                    segment_id = None
+                await self._close_current_turn(state)
             case "interrupt":
-                if segment_id is not None:
-                    await self._bus.publish(SegmentGenerationCompleted(segment_id=segment_id))
-                    segment_id = None
+                await self._close_current_turn(state)
                 await self._bus.publish(DiscardAvatarSpeechBuffer())
             case _:
                 _LOGGER.warning("external_agent: unknown control message", event=event)
-        return segment_id, sample_rate
 
-    async def _handle_audio_bytes(
-        self, raw_bytes: bytes, segment_id: SegmentId | None, sample_rate: int
-    ) -> SegmentId | None:
-        if segment_id is None:
+    async def _handle_audio_bytes(self, raw_bytes: bytes, state: _ConnectionState) -> None:
+        if state.segment_id is None:
             _LOGGER.warning("external_agent: audio received outside a turn, dropping")
-            return segment_id
-        buffer = SpeechBuffer.from_bytes(raw_bytes, sample_rate).resample(
+            return
+        if state.audio_format == "mp3":
+            assert state.mp3_decoder is not None
+            state.mp3_decoder.feed(raw_bytes)
+            return
+        buffer = SpeechBuffer.from_bytes(raw_bytes, state.sample_rate).resample(
             constant.NATIVE_SPEECH_SAMPLE_RATE
         )
-        await self._bus.publish(SegmentChunkGenerated(segment_id=segment_id, buffer=buffer))
-        return segment_id
+        await self._bus.publish(SegmentChunkGenerated(segment_id=state.segment_id, buffer=buffer))
 
     async def _handle_bus_events(self, bus: EventBus) -> None:
         async with bus.subscribe(TextEchoEnqueueText, Shutdown) as sub:
