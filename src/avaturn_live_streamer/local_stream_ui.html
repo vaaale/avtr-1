@@ -349,6 +349,7 @@
       { id: "openai", label: "OpenAI Realtime" },
       { id: "cartesia", label: "Cartesia" },
       { id: "pipeline", label: "Pipeline (STT+LLM+TTS)" },
+      { id: "external_agent", label: "External Agent" },
     ];
 
     // Echo cancellation + noise suppression + auto gain control. Suppresses
@@ -1022,6 +1023,27 @@
 
           ${engine === "pipeline" ? html`<${PipelinePanel} pipeline=${pipeline} />` : null}
 
+          ${engine === "external_agent" ? html`
+            <div class="engine-panel">
+              <div class="hint">
+                No credentials needed here. Starting a session with this engine waits for an
+                external agent process (its own STT/LLM/TTS already handled elsewhere) to connect
+                and drive the avatar directly with audio it has already synthesized.
+              </div>
+              <div class="field">
+                <label>Agent connects to</label>
+                <input type="text" readonly value=${`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/agent/audio`} />
+                <div class="hint">
+                  Bearer token via the <code>Authorization</code> header, matching the server's
+                  <code>AGENT_API_TOKEN</code>. JSON text frames for control
+                  (<code>session_start</code>, <code>turn_start</code>, <code>turn_end</code>,
+                  <code>interrupt</code>), binary frames for PCM16 mono audio. See
+                  <code>conversation_engines/external_agent_client.py</code> for the full protocol.
+                </div>
+              </div>
+            </div>
+          ` : null}
+
           <div class="field" style="margin-top:16px;">
             <label for="mic">Microphone</label>
             <select id="mic" value=${micId} onChange=${(e) => setMicId(e.target.value)}>
@@ -1467,6 +1489,9 @@
               speed: Number(pipelineTtsSpeed) || 1.0,
             },
           };
+        }
+        if (engine === "external_agent") {
+          return { type: "external_agent" };
         }
         throw new Error(`Unknown engine: ${engine}`);
       }, [

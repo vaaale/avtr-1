@@ -72,8 +72,19 @@ class PipelineConversationEngineConfig(BaseModel):
     model_config = ConfigDict(title="PipelineCEConfig")
 
 
+class ExternalAgentConversationEngineConfig(BaseModel):
+    """No STT/LLM/TTS of our own: waits for an authenticated external agent
+    process (its own STT/LLM/TTS already handled elsewhere) to connect over
+    `/agent/audio` and drive the avatar directly with pre-synthesized audio."""
+
+    type: Literal["external_agent"] = "external_agent"
+
+    model_config = ConfigDict(title="ExternalAgentCEConfig")
+
+
 ConversationEngineConfig = (
     OpenAIRealtimeAPIConversationEngineConfig
     | CartesiaConversationEngineConfig
     | PipelineConversationEngineConfig
+    | ExternalAgentConversationEngineConfig
 )

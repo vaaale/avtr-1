@@ -55,6 +55,11 @@ class Config(BaseSettings):
     pipeline_llm_base_url: str = Field(default="", validation_alias=AliasChoices("LLM_BASE_URL"))
     pipeline_tts_base_url: str = Field(default="", validation_alias=AliasChoices("TTS_BASE_URL"))
 
+    # Bearer token external agents must present to `/agent/audio` to drive the
+    # avatar via the "external_agent" engine (see conversation_engines/external_agent_client.py).
+    # Empty (the default) disables the endpoint entirely -- every connection is rejected.
+    agent_api_token: str = Field(default="", validation_alias=AliasChoices("AGENT_API_TOKEN"))
+
 
 @lru_cache
 def get_config() -> Config:

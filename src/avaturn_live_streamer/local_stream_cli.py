@@ -27,7 +27,7 @@ import httpx
 import typer
 import uvicorn
 from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile, WebSocket
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
@@ -42,6 +42,8 @@ from avaturn_live_streamer.conversation_engines.builders import (
     build_engine,
 )
 from avaturn_live_streamer.conversation_engines.clients.tts_client import OmniVoiceTtsClient
+from avaturn_live_streamer.conversation_engines.configs import ExternalAgentConversationEngineConfig
+from avaturn_live_streamer.conversation_engines.external_agent_client import ExternalAgentClient
 from avaturn_live_streamer.event_bus import EventBus
 from avaturn_live_streamer.events import Shutdown
 from avaturn_live_streamer.localrtc import (
@@ -83,6 +85,9 @@ from avaturn_live_streamer.worklets.timeout import TimeoutWorklet
 _LOGGER = get_logger()
 
 _UI_HTML_PATH = Path(__file__).parent / "local_stream_ui.html"
+_INTEGRATION_GUIDE_PATH = (
+    Path(__file__).parent.parent.parent / "docs" / "external-agent-integration.md"
+)
 
 
 class _LogLevel(str, Enum):
@@ -117,6 +122,10 @@ class _SessionSlot:
     def __init__(self) -> None:
         self._task: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
+        # Set by `/offer` when the session's engine is `external_agent`, read by
+        # `/agent/audio` to hand off the connection. Cleared alongside `_task`
+        # so a stale reference can't outlive its session.
+        self.external_agent: ExternalAgentClient | None = None
 
     async def claim(self) -> None:
         async with self._lock:
@@ -131,6 +140,7 @@ class _SessionSlot:
     def _on_done(self, task: asyncio.Task[None]) -> None:
         if task is self._task:
             self._task = None
+            self.external_agent = None
         if task.cancelled():
             _LOGGER.info("local-stream session cancelled; slot free")
             return
@@ -372,6 +382,49 @@ def _make_app(
             sdp_out = _filter_sdp_to_relay_only(sdp_out)
         return {"sdp": sdp_out, "type": local.type}
 
+    @app.get("/agent/docs")
+    async def agent_docs() -> Response:
+        """Public, unauthenticated copy of the `external_agent` integration guide
+        (`docs/external-agent-integration.md`) -- meant to be handed to (or
+        fetched by) whatever builds the other side of `/agent/audio`. No
+        `AGENT_API_TOKEN` needed to read this; it's documentation, not the
+        endpoint it describes.
+        """
+        if not _INTEGRATION_GUIDE_PATH.exists():
+            raise HTTPException(status_code=404, detail="integration guide not found")
+        return Response(content=_INTEGRATION_GUIDE_PATH.read_text(), media_type="text/markdown")
+
+    @app.websocket("/agent/audio")
+    async def agent_audio(websocket: WebSocket) -> None:
+        """Attach point for the `external_agent` engine (see
+        `conversation_engines/external_agent_client.py` for the wire protocol).
+
+        Auth is checked *before* accepting the connection (an invalid/missing
+        bearer token results in a rejected handshake, not an accepted socket
+        that's then closed) and requires `AGENT_API_TOKEN` to be configured --
+        with it unset, every connection is rejected, disabling this endpoint.
+        """
+        expected_token = get_config().agent_api_token
+        auth_header = websocket.headers.get("authorization", "")
+        presented_token = (
+            auth_header[len("Bearer ") :].strip()
+            if auth_header.lower().startswith("bearer ")
+            else ""
+        )
+        if not expected_token or presented_token != expected_token:
+            _LOGGER.warning("agent/audio: rejected (missing/invalid bearer token)")
+            await websocket.close(code=4401)
+            return
+
+        engine = slot.external_agent
+        if engine is None:
+            _LOGGER.warning("agent/audio: rejected (no active external_agent session)")
+            await websocket.close(code=4404)
+            return
+
+        await websocket.accept()
+        await engine.attach_websocket(websocket)
+
     @app.post("/offer")
     async def offer(body: _OfferBody) -> dict[str, str]:
         await slot.claim()
@@ -386,6 +439,17 @@ def _make_app(
         except Exception as exc:
             _LOGGER.warning("engine build failed", error=str(exc))
             raise HTTPException(status_code=400, detail=f"engine build failed: {exc}") from exc
+
+        engine_config, engine_run = built_engine
+        if isinstance(engine_config, ExternalAgentConversationEngineConfig):
+            if not get_config().agent_api_token:
+                raise HTTPException(
+                    status_code=400,
+                    detail="external_agent engine requires AGENT_API_TOKEN to be set",
+                )
+            # `engine_run` is `ExternalAgentClient(...).run` bound to the instance
+            # `/agent/audio` needs a handle to, to hand off the WebSocket connection.
+            slot.external_agent = engine_run.__self__  # type: ignore[attr-defined]
 
         ice_servers = await resolve_ice_servers()
         pc = RTCPeerConnection(configuration=RTCConfiguration(iceServers=ice_servers))

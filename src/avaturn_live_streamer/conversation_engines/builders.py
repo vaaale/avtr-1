@@ -21,16 +21,18 @@ from avaturn_live_streamer.conversation_engines.cartesia_client import CartesiaA
 from avaturn_live_streamer.conversation_engines.configs import (
     CartesiaConversationEngineConfig,
     ConversationEngineConfig,
+    ExternalAgentConversationEngineConfig,
     OpenAIRealtimeAPIConversationEngineConfig,
     OpenaiRealtimeApiVoice,
     PipelineConversationEngineConfig,
 )
+from avaturn_live_streamer.conversation_engines.external_agent_client import ExternalAgentClient
 from avaturn_live_streamer.conversation_engines.pipeline_client import PipelineClient
 from avaturn_live_streamer.conversation_engines.realtime_api_client import RealtimeApiClient
 from avaturn_live_streamer.event_bus import EventBus
 
-EngineKind = Literal["openai", "cartesia", "pipeline"]
-ENGINE_KINDS: tuple[EngineKind, ...] = ("openai", "cartesia", "pipeline")
+EngineKind = Literal["openai", "cartesia", "pipeline", "external_agent"]
+ENGINE_KINDS: tuple[EngineKind, ...] = ("openai", "cartesia", "pipeline", "external_agent")
 
 type EngineRun = Callable[[EventBus, StreamClocks], Coroutine[None, None, None]]
 type BuiltEngine = tuple[ConversationEngineConfig, EngineRun]
@@ -60,11 +62,15 @@ class CartesiaEngineOptions(BaseModel):
     agent_id: str
 
 
-# `PipelineConversationEngineConfig` doubles as its own `EngineOptions`: unlike
-# OpenAI/Cartesia there's no ephemeral-token minting step between what the
-# browser sends and what the engine runs with, so no separate options model.
+# `PipelineConversationEngineConfig`/`ExternalAgentConversationEngineConfig`
+# double as their own `EngineOptions`: unlike OpenAI/Cartesia there's no
+# ephemeral-token minting step between what the browser sends and what the
+# engine runs with, so no separate options model.
 EngineOptions = Annotated[
-    OpenAIEngineOptions | CartesiaEngineOptions | PipelineConversationEngineConfig,
+    OpenAIEngineOptions
+    | CartesiaEngineOptions
+    | PipelineConversationEngineConfig
+    | ExternalAgentConversationEngineConfig,
     Discriminator("type"),
 ]
 
@@ -157,6 +163,14 @@ async def build_pipeline(
     return options, PipelineClient(options, stream_id=stream_id).run
 
 
+async def build_external_agent(
+    *,
+    stream_id: str,
+    options: ExternalAgentConversationEngineConfig,
+) -> BuiltEngine:
+    return options, ExternalAgentClient(options, stream_id=stream_id).run
+
+
 async def build_engine(options: EngineOptions, *, stream_id: str) -> BuiltEngine:
     match options:
         case OpenAIEngineOptions():
@@ -165,3 +179,5 @@ async def build_engine(options: EngineOptions, *, stream_id: str) -> BuiltEngine
             return await build_cartesia(stream_id=stream_id, options=options)
         case PipelineConversationEngineConfig():
             return await build_pipeline(stream_id=stream_id, options=options)
+        case ExternalAgentConversationEngineConfig():
+            return await build_external_agent(stream_id=stream_id, options=options)
