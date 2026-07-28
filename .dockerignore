@@ -1,0 +1,18 @@
+# Bind-mounted at runtime (see docker-compose.yml) -- excluding it here keeps
+# the build context small and avoids ever baking multi-GB weights/TensorRT
+# engines into an image layer.
+artifacts/
+
+.git/
+.venv/
+.pixi/
+__pycache__/
+*.pyc
+.pytest_cache/
+.idea/
+
+# Secrets: loaded into the container via docker-compose's `env_file:`, never
+# copied into the image itself.
+.env
+.env.*
+!.env.example

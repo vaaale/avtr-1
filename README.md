@@ -97,6 +97,28 @@ Pass `--port` to choose the port the browser connects to (default 7860; also set
 pixi run interactive-demo --port 9000
 ```
 
+### Docker (alternative to pixi)
+
+Requires [nvidia-container-toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)
+on the host for GPU passthrough. `artifacts/` (weights + compiled TensorRT
+engines, `$AVTR1_LOCAL_STORAGE`) is bind-mounted, not baked into the image --
+they're GPU-specific and expensive to rebuild, so they persist across
+container recreations. If you already have a populated `artifacts/`
+directory (e.g. from a prior pixi-based setup), it's reused as-is.
+
+```bash
+docker compose build
+
+# One-time setup on an empty artifacts/ (skip if already populated):
+docker compose run --rm avatar pixi run download           # prompts for `hf auth login`,
+                                                             # or set HF_TOKEN to skip the prompt
+docker compose run --rm avatar pixi run build-trt-engines
+
+docker compose up
+```
+
+Copy `.env.example` to `.env` first (same file used for non-Docker runs) --
+`docker-compose.yml` loads it directly. Open `http://localhost:7860/`.
 
 ### Run offline generation
 

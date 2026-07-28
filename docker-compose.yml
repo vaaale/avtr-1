@@ -1,0 +1,36 @@
+services:
+  avatar:
+    build: .
+    image: avtr1-live-avatar:latest
+    env_file:
+      # Same secrets file used for non-Docker runs -- OPENAI__API_KEY,
+      # STT/LLM/TTS_BASE_URL, AGENT_API_TOKEN, TURN credentials, etc.
+      # Note: `docker compose` also auto-reads a file literally named `.env`
+      # in this directory for its own `${VAR}` substitution within this file
+      # -- harmless here since nothing below uses that syntax, just worth
+      # knowing before you add any.
+      - .env
+    environment:
+      # The app's own default (127.0.0.1) only accepts connections from
+      # inside the container; bind all interfaces so the port mapping below
+      # actually reaches it.
+      STREAMER_HOST: "0.0.0.0"
+      STREAMER_PORT: "7860"
+    ports:
+      - "7860:7860"
+    volumes:
+      # Model weights + compiled TensorRT engines ($AVTR1_LOCAL_STORAGE,
+      # which defaults to <repo root>/artifacts -- see README). TRT engines
+      # are GPU-specific and expensive to rebuild, so this persists them
+      # across container recreations instead of baking them into the image.
+      # If this is empty on first run, see README's Docker section for the
+      # one-time `pixi run download` / `build-trt-engines` setup.
+      - ./artifacts:/app/artifacts
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: ["gpu"]
+    restart: unless-stopped
